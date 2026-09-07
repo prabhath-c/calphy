@@ -75,6 +75,12 @@ def make_runner(directory, cores=1, cmdargs=""):
     return LibraryRunner(cores=cores, cmdargs=cmdargs, directory=str(directory))
 
 
+def make_runner_with_lmp(directory, lmp, cores=1, cmdargs=""):
+    from calphy.library_runner import LibraryRunner
+
+    return LibraryRunner(cores=cores, cmdargs=cmdargs, directory=str(directory), lmp=lmp)
+
+
 # --------------------------------------------------------------------------- #
 # Construction
 # --------------------------------------------------------------------------- #
@@ -102,11 +108,12 @@ def test_missing_pylammpsmpi_raises_helpful_error(tmp_path, monkeypatch):
 #
 # create_object is called once per stage of a job (once for run_averaging,
 # again for run_integration, ...), so a fresh LibraryRunner wraps the same
-# externally-supplied session on every stage. That runner must not build its
-# own session, must not activate MLIAP a second time, must reset the live
-# session's state (a later stage's session already has a box/atoms from an
-# earlier stage -- unlike a freshly-built internal LammpsLibrary), and must
-# not close a session it doesn't own when its own stage finishes.
+# externally-supplied session on every stage. LibraryRunner itself stays a
+# thin wrapper -- it uses whatever session it's given and closes what
+# close() tells it to, regardless of where that session came from. Knowing
+# whether a session should actually be closed or just reset between stages
+# is Phase.lammps_close's job (see test_phase_lammps_close_* below), not
+# LibraryRunner's.
 # --------------------------------------------------------------------------- #
 def test_constructor_with_external_lmp_uses_it_directly(tmp_path, fake_pylammpsmpi):
     from calphy.library_runner import LibraryRunner
@@ -115,16 +122,6 @@ def test_constructor_with_external_lmp_uses_it_directly(tmp_path, fake_pylammpsm
     run = LibraryRunner(cores=2, cmdargs="", directory=str(tmp_path), lmp=external)
 
     assert run.lmp is external
-    assert not run._owns_lmp
-
-
-def test_constructor_with_external_lmp_issues_clear(tmp_path, fake_pylammpsmpi):
-    from calphy.library_runner import LibraryRunner
-
-    external = FakeLammpsLibrary(cores=1, working_directory=str(tmp_path))
-    LibraryRunner(cores=1, cmdargs="", directory=str(tmp_path), lmp=external)
-
-    assert external.commands == ["clear"]
 
 
 def test_constructor_with_external_lmp_skips_mliap_activation(
@@ -140,7 +137,9 @@ def test_constructor_with_external_lmp_skips_mliap_activation(
     assert external.lmp.activated == []
 
 
-def test_close_does_not_close_external_lmp(tmp_path, fake_pylammpsmpi):
+def test_close_closes_an_external_lmp_too(tmp_path, fake_pylammpsmpi):
+    """close() always closes -- LibraryRunner doesn't decide whether a
+    session should be closed, it just does what it's told."""
     from calphy.library_runner import LibraryRunner
 
     external = FakeLammpsLibrary(cores=1, working_directory=str(tmp_path))
@@ -148,8 +147,17 @@ def test_close_does_not_close_external_lmp(tmp_path, fake_pylammpsmpi):
 
     run.close()
 
+    assert external.closed
+
+
+def test_clear_resets_state_without_closing(tmp_path, fake_pylammpsmpi):
+    external = FakeLammpsLibrary(cores=1, working_directory=str(tmp_path))
+    run = make_runner_with_lmp(tmp_path, external)
+
+    run.clear()
+
+    assert external.commands == ["clear"]
     assert not external.closed
-    assert run._closed  # this runner still considers itself done
 
 
 def test_run_averaging_tolerates_a_late_avg_dat_write(make_calc, recorded_job, tmp_path):
@@ -168,24 +176,94 @@ def test_run_averaging_tolerates_a_late_avg_dat_write(make_calc, recorded_job, t
     job.run_averaging()
 
 
-def test_external_lmp_survives_reuse_across_multiple_runners(tmp_path, fake_pylammpsmpi):
+# --------------------------------------------------------------------------- #
+# Phase.lammps_close: the actual owns-vs-external decision
+#
+# Every driver stage calls self.lammps_close(lmp) once it's done with its
+# runner. For calphy's own session that means closing it; for an externally-
+# supplied one (self.lmp, set in Phase.__init__ and reused across every
+# stage of this job) closing here would kill it before the next stage gets
+# to use it -- reset it instead and leave it open.
+# --------------------------------------------------------------------------- #
+class _FakeRunner:
+    """Minimal stand-in for a LibraryRunner, just to observe which of
+    clear()/close() Phase.lammps_close calls -- independent of LibraryRunner's
+    own implementation of either."""
+
+    def __init__(self):
+        self.cleared = False
+        self.closed = False
+
+    def clear(self):
+        self.cleared = True
+
+    def close(self):
+        self.closed = True
+
+
+def test_lammps_close_clears_an_external_library_session(make_calc):
+    from calphy.solid import Solid
+
+    calc = make_calc("B1", execution_mode="library")
+    job = Solid(calculation=calc, simfolder=".", lmp=object())
+    runner = _FakeRunner()
+
+    job.lammps_close(runner)
+
+    assert runner.cleared
+    assert not runner.closed
+
+
+def test_lammps_close_closes_calphys_own_session(make_calc):
+    from calphy.solid import Solid
+
+    calc = make_calc("B1", execution_mode="library")
+    job = Solid(calculation=calc, simfolder=".")  # no lmp= -- calphy's own session
+    runner = _FakeRunner()
+
+    job.lammps_close(runner)
+
+    assert runner.closed
+    assert not runner.cleared
+
+
+def test_lammps_close_closes_external_session_outside_library_mode(make_calc):
+    """An external lmp only matters when execution_mode="library" -- outside
+    that, create_object never touches self.lmp at all (it always builds a
+    fresh ExecutableRunner), so there's nothing to reuse and lammps_close
+    should just close what it's given."""
+    from calphy.solid import Solid
+
+    calc = make_calc("B1", execution_mode="executable")
+    job = Solid(calculation=calc, simfolder=".", lmp=object())
+    runner = _FakeRunner()
+
+    job.lammps_close(runner)
+
+    assert runner.closed
+    assert not runner.cleared
+
+
+def test_external_lmp_survives_reuse_across_job_stages(tmp_path, fake_pylammpsmpi, make_calc):
     """Regression test for the actual multi-stage bug: a Solid/Alchemy job builds
     a new LibraryRunner per stage (create_object is called once per stage), all
-    wrapping the same external lmp. Closing the first stage's runner must leave
-    the session usable by the second stage's runner -- before this fix, close()
-    unconditionally called lmp.close(), so the second stage inherited a dead
-    session and its very first command would fail against a real pylammpsmpi
-    LammpsLibrary."""
-    from calphy.library_runner import LibraryRunner
+    wrapping the same external lmp, and ends each stage with lammps_close --
+    which must reset rather than close a session it doesn't own, or the next
+    stage inherits a dead session and its first command fails against a real
+    pylammpsmpi LammpsLibrary."""
+    from calphy.solid import Solid
 
     external = FakeLammpsLibrary(cores=1, working_directory=str(tmp_path))
+    calc = make_calc("B1", execution_mode="library")
+    job = Solid(calculation=calc, simfolder=str(tmp_path), lmp=external)
 
-    stage_one = LibraryRunner(cores=1, cmdargs="", directory=str(tmp_path), lmp=external)
+    stage_one = make_runner_with_lmp(tmp_path, external)
     stage_one.command("run 100")
-    stage_one.close()
+    job.lammps_close(stage_one)
 
-    stage_two = LibraryRunner(cores=1, cmdargs="", directory=str(tmp_path), lmp=external)
+    stage_two = make_runner_with_lmp(tmp_path, external)
     stage_two.command("run 200")
+    job.lammps_close(stage_two)
 
     assert not external.closed
     assert "run 200" in external.commands

@@ -2387,4 +2387,19 @@ class Phase:
             yaml.safe_dump(metadata, fout)
 
     def lammps_close(self, lmp):
-        lmp.close()
+        """End a stage's LAMMPS runner.
+
+        Every driver stage (run_averaging, run_integration, ...) calls this
+        once it's done with its runner. For calphy's own session (built fresh
+        each stage by create_object) that means actually closing it. For an
+        externally-supplied session (self.lmp, set in __init__ and reused
+        across every stage of this job) that would be wrong: closing it here
+        would kill it before the next stage gets to use it, leaving that
+        stage holding a dead session. Reset its state instead and leave it
+        open -- its lifetime is the caller's responsibility, same as the
+        executor it's built on.
+        """
+        if self.lmp is not None and self.calc.execution_mode == "library":
+            lmp.clear()
+        else:
+            lmp.close()
